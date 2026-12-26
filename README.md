@@ -2,22 +2,22 @@
 <h1 align="center">Roost</h1>
 
 <p align="center"><b>Smart heating planner for Weheat and Quatt heat pumps.</b><br>
-Plans your thermostat 24 hours ahead on price, weather and the heat your house stores — and learns your house by itself.</p>
+Plans your thermostat — or the flow temperature itself, over OpenTherm — 24 hours ahead on price, weather and the heat your house stores, and learns your house by itself.</p>
 
 <p align="center">
-<a href="https://my.home-assistant.io/redirect/hacs_repository/?owner=Akashironld&repository=ha-roost&category=integration"><img src="https://my.home-assistant.io/badges/hacs_repository.svg" alt="Open in HACS" height="36"></a>
+<a href="https://my.home-assistant.io/redirect/hacs_repository/?owner=Akashironld&repository=ha-roost&category=integration"><img src="https://my.home-assistant.io/badges/hacs_repository.svg" alt="Open in Home Assistant" height="36"></a>
 <a href="https://ko-fi.com/akashironl/?hidefeed=true&widget=true&embed=true"><img src="https://storage.ko-fi.com/cdn/kofi2.png?v=3" alt="Buy me a coffee on Ko-fi" height="36"></a>
 </p>
 
 > **Status: beta.** Roost starts in **shadow mode**: it shows what it would do and why, without touching your
-> thermostat, until you let it steer. Not affiliated with Weheat or Quatt.
+> thermostat or gateway, until you let it steer. Use at your own risk ([disclaimer](#disclaimer)). Not affiliated with Weheat or Quatt.
 >
 > 📖 **New here? Follow the [setup and user guide](docs/GUIDE.md)** — from installing to letting Roost steer, step by step.
 > What to expect: [simulations](docs/SIMULATIONS.md).
 >
 > 🧪 **Testing the beta?** What to expect and what to report: [docs/TESTERS.md](docs/TESTERS.md).
 
-<p align="center"><img src="assets/card-overview.png" width="520" alt="The Roost card: the plan for the next 24 hours, the expected room temperature, the tariff per hour and why"></p>
+<p align="center"><img src="assets/card-overview.png" width="520" alt="The Roost card: what it does now and why, the heat stored in the house, the hours ahead with the price and the room temperature"></p>
 
 ## What it does
 
@@ -34,7 +34,7 @@ Plans your thermostat 24 hours ahead on price, weather and the heat your house s
 - **Learns your house** every night: heat loss, the heat the house stores, how long the floor holds it, the facade the
   sun comes in through, wind, internal gains per hour of the day. A new model is only used when it predicts better.
 - **Learns your heat pump**: its COP, how it responds to the thermostat (an OpenTherm thermostat modulates and the heat
-  pump follows slowly — Roost plans with that delay), its lowest output, when it makes hot water. When the heat pump
+  pump follows slowly — Roost plans with that delay), its lowest output, when it makes hot water, how often it defrosts in cold damp air. When the heat pump
   answers differently once Roost steers, the last week's own response takes over.
 - **Starts from last winter.** It imports the heat pump's hourly history (a year): for a Weheat from Weheat, read-only,
   with its own Weheat login (you log in with your Weheat account in the setup); for a Quatt from Home Assistant's own
@@ -46,6 +46,14 @@ Plans your thermostat 24 hours ahead on price, weather and the heat your house s
 - **Dynamic or fixed price**, solar, home battery (energy from the battery is valued at what refilling it costs), net
   metering or not. Only published prices steer the plan; a price sensor without a forecast works too (a fixed rate is
   repeated, a dynamic price is estimated from the day-ahead prices).
+- **Or it chooses the water temperature itself.** With an OpenTherm gateway between Home Assistant and the heat pump
+  (tested: the THRM ONE), Roost plans a heat output per hour and asks for the flow temperature that makes it, instead of
+  steering a thermostat: long, low runs in the cheap hours, whole hours off, the lowest output it learned. The gateway
+  can also take the plan, so it carries on with it when Home Assistant is gone ([below](#steering-the-water-temperature-directly-opentherm-gateway)).
+- **Comfort as a range**: at least your comfort temperature in the comfort hours, a little warmer only when storing
+  heat pays, and an eco minimum outside them (*Comfort 20–22 °C · warm at 07:00 · outside that at least 18 °C*). Every
+  night Roost replays the last day with eco and the top of the range a degree different, and the card shows what that
+  would have cost per week.
 - **Comfort per weekday**: one daily interval, or several comfort periods per weekday on quarter hours (also through
   midnight) — set in the card or in *Configure → Comfort*.
 - **Extra rooms**: radiators upstairs or a bedroom get a minimum in their own hours, so Roost never lets the heat pump
@@ -70,7 +78,8 @@ Plans your thermostat 24 hours ahead on price, weather and the heat your house s
   plan with the expected room temperature, the tariff per hour, own solar and the hours the heat pump will heat, **why
   each hour is what it is**, the heat pump's starts and run length today, and what it saves with a calendar of the
   days that count; the plan and the last week as a **table**; and a **look back**: what was planned beside what
-  happened, how well it predicted, a log of every change and why, and a report to keep.
+  happened, how well it predicted, a log of every change and why, and a report to keep; and an **Energy** tab per hour,
+  day, week or month: heat, electricity, COP, defrosts and cost from Home Assistant's statistics, with a CSV.
 - **Explains its saving.** Per hour, for yesterday and the next 24 hours, Roost beside the equally comfortable steady
   thermostat it is compared with, and every change of the plan with why (in the report and as `roost.explain_saving`).
   A day's saving only counts when Roost's replay of that day matches the heating electricity and room temperatures
@@ -84,20 +93,29 @@ Plans your thermostat 24 hours ahead on price, weather and the heat your house s
 
 | | |
 |:---:|:---:|
-| <img src="assets/card-overview.png" width="400" alt="Overview"><br>**Overview** — what Roost does now and why, the plan for the next 24 hours with the tariff, and the next change | <img src="assets/card-table.png" width="400" alt="Table"><br>**Table** — the plan per hour with the reason, and the last 7 days: planned and set, room measured and expected, price, electricity |
-| <img src="assets/card-curve.png" width="400" alt="Curve"><br>**Curve** — the heating curve your house needs as the five points of the Weheat app, beside every hour the heat pump ran | <img src="assets/card-lookback.png" width="400" alt="Look back"><br>**Look back** — what was planned beside what happened, how well the room was predicted 6 hours ahead, and a log of every change |
+| <img src="assets/card-overview.png" width="400" alt="Now"><br>**Now** — one sentence on what Roost does and why, the house with the heat it holds, the heat pump with its COP, and the hours ahead | <img src="assets/card-lookback.png" width="400" alt="Look back"><br>**Look back** — what heating cost, how well the room was predicted 6 hours ahead, and the log, the hours per day and a report folded below |
+| <img src="assets/card-energy.png" width="400" alt="Energy"><br>**Energy** — per hour, day, week or month: heat, electricity, COP, performance against what Roost learned of this heat pump, and cost | <img src="assets/card-comfort.png" width="400" alt="Comfort"><br>**Comfort** — drag the temperatures and the comfort periods; every other setting is below |
 
-<sub>Overview, table and look back: Roost's own planner and control on two simulated winter days with dynamic prices
-(an example, not a promise); the curve: a real house. Screenshots of v0.7: since v0.8 the card also has a status line,
-the heat pump's runs and the savings calendar.</sub>
+There is also a **classic** design with the same figures and settings, chosen in the card's editor or per device:
+
+| | |
+|:---:|:---:|
+| <img src="assets/card-classic.png" width="400" alt="Classic: overview"><br>**Overview** — the flow it asks and what the heat pump makes, the plan for the next 24 hours with the tariff, and the next change | <img src="assets/card-table.png" width="400" alt="Table"><br>**Table** — the plan per hour with the reason, and the last 7 days |
+| <img src="assets/card-curve.png" width="400" alt="Heating curve"><br>**Heating curve** — the curve your house needs as the five points of the Weheat app, beside every hour the heat pump ran (in both designs) | |
+
+<sub>Screenshots of v0.10.0 on the author's own house (a Weheat Blackbird P80 steered over OpenTherm by a THRM ONE,
+floor heating and fan coils, dynamic prices), late December 2026: real numbers (the comfort hours are an example), an
+example and not a promise.</sub>
 
 ## Quick start
 
-1. **HACS**: click the button below (or HACS → ⋮ → *Custom repositories* → add this repository as an
+1. **Install**: click the button below. It opens the repository in the **Marketplace** (Home Assistant 2026.11 and
+   newer) or in **HACS** on older versions (or add it by hand: ⋮ → *Custom repositories* → add this repository as an
    *Integration*) → open **Roost** → ⋮ → *Redownload* → turn on **Show beta versions** (the beta versions are
-   pre-releases) → download → restart Home Assistant.
+   pre-releases) → download. From Home Assistant 2026.11 no restart is needed; with HACS on an older version, restart
+   Home Assistant. An **update** still needs a restart; Home Assistant asks for it in *Settings → System → Repairs*.
 
-   [![Open in HACS](https://my.home-assistant.io/badges/hacs_repository.svg)](https://my.home-assistant.io/redirect/hacs_repository/?owner=Akashironld&repository=ha-roost&category=integration)
+   [![Open in Home Assistant](https://my.home-assistant.io/badges/hacs_repository.svg)](https://my.home-assistant.io/redirect/hacs_repository/?owner=Akashironld&repository=ha-roost&category=integration)
 2. **Settings → Devices & services → Add integration → Roost**
    ([![Add the integration](https://my.home-assistant.io/badges/config_flow_start.svg)](https://my.home-assistant.io/redirect/config_flow_start/?domain=roost)). Pick **Weheat** or **Quatt**, then your heat pump and thermostat; Roost fills in
    what it finds (room sensor, price sensor, solar and battery, your comfort temperatures) — check it and submit.
@@ -114,8 +132,9 @@ Everything else — every screen, every setting, the card, repairs, troubleshoot
 - A **Weheat** heat pump with the official Weheat integration, or a **Quatt** heat pump (single or Duo) with the
   [Quatt integration](https://github.com/marcoboers/home-assistant-quatt) and its local CIC connection (see
   [Quatt](#quatt) below).
-- The **thermostat** that drives it, as a `climate` entity in Home Assistant (OpenTherm best; on/off works). The heat
-  pump must follow the thermostat, not only its own heating curve — Roost checks this.
+- The **thermostat** that drives it, as a `climate` entity in Home Assistant that Roost can set (OpenTherm best; on/off
+  works). The heat pump must follow the thermostat, not only its own heating curve — Roost checks this and only offers
+  to steer when both hold. **Or** an OpenTherm gateway with a room temperature sensor, such as the [elvinhome THRM ONE](https://elvinhome.io/shop/thrm-one-60) ([supported gateways](#supported-gateways)).
 - An **electricity price**: a sensor with the prices of the coming hours (evcc, Nord Pool, Tibber, ENTSO-e, Frank
   Energie, Zonneplan, … are read automatically) — or, without one, the **built-in day-ahead prices** with your
   supplier's formula — or your fixed contract's rate. A sensor with only the current price works, but plans less well.
@@ -130,10 +149,54 @@ Roost speaks English, Dutch, German and French (the setup, the card and the noti
 |---|---|
 | OpenTherm thermostat (Lyric T6, Nest, Tado, Remeha, …) | Best: the heat pump's response is learned from the heat pump's history (Weheat's, or Home Assistant's statistics for a Quatt), also last winter |
 | On/off thermostat, heat pump on its heating curve when asked | Works: Roost records the setpoint itself and learns the response in a few weeks |
+| OpenTherm gateway between Home Assistant and the heat pump ([supported gateways](#supported-gateways)) | Most precise: Roost chooses the flow temperature per hour itself, no thermostat in between |
 | Heat pump only on its own heating curve | Roost cannot steer, and says so — its heating curve advice still helps you set that curve |
 
 Floor heating stores the most heat, so Roost can shift the most; with radiators the house itself is the buffer and the
 saving is smaller. A thermostat with its own schedule or learning works against Roost: turn that off (Roost notices it).
+
+## Steering the water temperature directly (OpenTherm gateway)
+
+Instead of a thermostat's setpoint, Roost can ask the heat pump for a **flow temperature** each hour through an
+OpenTherm gateway between Home Assistant and the heat pump. That is the most precise way: Roost then chooses the heat
+output itself, without a thermostat in between. Any gateway works that has these in Home Assistant:
+
+| What | Entity | Notes |
+|---|---|---|
+| The flow temperature to ask for | `number` | Roost sets it; 0 means no heat demand |
+| The gateway's state | `sensor` | The value that means "steered by Home Assistant" is a setting (default `home_assistant`) |
+| Steered by Home Assistant, or on the gateway's own heating curve | `select` or `input_select` | The two option names are settings (default `Home Assistant` / `Heating curve`) |
+| The room temperature | `sensor` | Required: Roost steers on the room, not on a thermostat |
+
+Optional: the gateway's lowest and highest flow temperature (`number`; Roost then keeps within them and shows them),
+its communication status (`binary_sensor`) and the heat pump's maximum capacity (`sensor`).
+
+### Supported gateways
+
+| Gateway | Status | What you need |
+|---|---|---|
+| **[elvinhome THRM ONE](https://elvinhome.io/shop/thrm-one-60)** (ESP32-C6, ESPHome) | **Tested** on a Weheat Blackbird P80, in daily use | The **[firmware for Roost](firmware/thrm-one/README.md)** (GPL-3.0, built on elvinhome's [open firmware](https://codeberg.org/elvinhome/thrm-one)): it has everything above, takes Roost's plan for when Home Assistant is gone and falls back to its own heating curve. Step by step: the [guide](docs/GUIDE.md#steering-over-opentherm) |
+| Another ESPHome gateway with the OpenTherm component | Should work, not tested | A template `select` and `sensor` for the mode and the state; `reboot_timeout: 0s` (below) |
+| The OpenTherm Gateway (OTGW, `opentherm_gw` integration) | Not tested | It sets the flow temperature through a service rather than a `number`, so it needs a helper in between |
+
+Used another gateway with Roost? Tell us in the [issues](https://github.com/Akashironld/ha-roost/issues), so it can go in this list. The author's THRM ONE was provided free of charge by elvinhome.
+
+### Good to know
+
+- **Safety:** the gateway itself must fall back to its own heating curve when Home Assistant goes away (a restart, a
+  crash, the network). Roost cannot make it do that. Check this before you let Roost steer.
+- **Optional: Roost's plan on the gateway.** A gateway with an ESPHome action `set_plan` (`flows: float[]`, the flow
+  per hour from the current hour, 0 = off; `outside: float[]`, the outdoor temperature Roost planned with per hour, as the
+  heat pump's own air sensor reads it; `sec_into_hour: int`) gets the plan from Roost on every new plan and else every
+  hour, while Roost steers. When Home Assistant or Roost goes away it can run that plan instead of its plain heating
+  curve. An empty plan means "forget it": Roost sends one when it stops steering (shadow, off, removed). Without the
+  action Roost sends nothing. The THRM ONE firmware runs the plan hour by hour, corrected for the real outdoor
+  temperature, never more than 5 °C above its heating curve and off for at most 3 hours in a row (2 below 0 °C).
+- **ESPHome gateways: no reboot when Home Assistant is gone.** ESPHome restarts a device after 15 minutes without Wi-Fi
+  or without Home Assistant (`reboot_timeout`). A restart means some 15 seconds without OpenTherm, and a Weheat then
+  stops and waits about an hour before it starts again — every 15 minutes, as long as Home Assistant is away. Set
+  `reboot_timeout: 0s` under `api:` and `wifi:`. The same goes for updating the firmware: not while the heat pump heats
+  (during hot water it is fine; the Weheat makes that itself).
 
 ## Quatt
 
@@ -152,6 +215,7 @@ The Quatt CIC's local API is read-only, so Roost does not command the heat pump:
   the maximum output comes from the rating Quatt gives the outdoor units.
 - **No hot water** (a Quatt makes none). A hybrid is recognised by the hours its boiler really gave heat, so a Quatt
   whose boiler was removed counts as all-electric.
+- **Steering over OpenTherm** (the gateway above): tested on a Weheat only; with a Quatt it has not been tried.
 - **Electricity per hour and day**: a Quatt has no energy meter, so Roost integrates the power input while it heats.
 
 | | Weheat | Quatt |
@@ -186,7 +250,24 @@ penalties and a small cost per change; extra rooms add their own. A dynamic-prog
 plan, which is then refined with the heat pump's real delay. The plan holds and is made afresh
 only for a reason (new prices, the room off the plan, a changed forecast, a change of yours). More in [docs/DESIGN.md](docs/DESIGN.md).
 
+## Disclaimer
+
+Roost is provided **as is, without warranty of any kind** (see the [MIT licence](LICENSE)); the firmware in
+[firmware/thrm-one](firmware/thrm-one/README.md) likewise under its GPL-3.0 licence. **You use it at your own risk.**
+Roost changes how your heating runs: it sets your thermostat or asks your heat pump for a flow temperature. The authors
+and contributors are not liable for any damage, discomfort, extra energy cost, loss of warranty or other consequence of
+using Roost or the firmware, or of flashing a device. Check that your thermostat or gateway falls back safely on its own
+(see *Good to know* above), keep an eye on your house the first days it steers, and follow the manufacturer's
+instructions for your heat pump. Roost is not affiliated with, endorsed or supported by Weheat, Quatt, elvinhome or The
+OpenTherm Association.
+
 ## Credits
+
+**Thank you, Elvin** ([elvinhome](https://elvinhome.io)), for the THRM ONE: an open OpenTherm controller with open
+firmware and hardware, the unit you sponsored for developing Roost's OpenTherm steering, and for taking the Weheat-proof
+decoder into ESPHome ([esphome/esphome#23245](https://github.com/esphome/esphome/pull/23245)).
+Roost is not affiliated with elvinhome, Weheat or The OpenTherm Association; OpenTherm is a trademark of The OpenTherm
+Association.
 
 Quatt support: the [Quatt integration](https://github.com/marcoboers/home-assistant-quatt) by marcoboers and
 patrickvorgers, whose entity keys Roost reads.

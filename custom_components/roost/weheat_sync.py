@@ -1,238 +1,284 @@
-"""A Weheat heat pump: the Weheat integration's entities, Roost's Weheat login and the heat pump's history (the import in
-months, the nightly refresh). A mixin of RoostManager (manager.py, WeheatManager): the methods use its state."""
+"""A Weheat heat pump, Home Assistant's side: the Weheat integration's entities and meters, Roost's Weheat login and
+the heat pump's history (the import in months, the nightly refresh), the unit's settings and fixed data, the heating
+curve advice. What is kept and how is in core/weheat.py.
+
+WeheatSync (held by RoostManager as `wh`; for a Quatt QuattSync in its place, quatt_sync.py, with the same methods)
+reaches the rest of Roost only through WeheatHost: the Weheat bundle (read and replaced, never held over an await),
+events, notices, saving, learning."""
 from __future__ import annotations
 
-from .mgr_common import *  # noqa: F401,F403 - the shared imports and constants
-from .mgr_common import _LOGGER, _f, _i, _iso_ts  # noqa: F401
-from . import curve
-from .weheat_api import async_pump_info, async_settings
+import logging
+import time
+import traceback
+from dataclasses import replace
+from datetime import datetime, timedelta, timezone
+from typing import Any, Protocol
+
+from homeassistant.helpers import device_registry as dr
+from homeassistant.helpers import entity_registry as er
+from homeassistant.util import dt as dt_util
+
+from . import check, curve, history
+from .const import CONF_HEAT_PUMP, CONF_IMPORT_ON_SETUP, WEHEAT, WEHEAT_IMPORT_DAYS
+from .core import weheat as cweheat
+from .mgr_common import WEHEAT_FIELDS
+from .weheat_api import (
+    WeheatLoginNeeded,
+    WeheatUnavailable,
+    async_fetch_history,
+    async_fetch_months,
+    async_pump_info,
+    async_settings,
+    heat_pump_id,
+)
+
+_LOGGER = logging.getLogger(f"{__package__}.manager")   # the name it always had (log settings, bug reports)
 
 
-class WeheatMixin:
-    # ------------------------------------------------------------ entities, the store
-    def _resolve_pump(self) -> None:
-        """The Weheat integration's entities of the chosen heat pump by role (const.WEHEAT), by their translation_key."""
-        reg = er.async_get(self.hass)
-        dev_id = self.conf.get(CONF_HEAT_PUMP)
-        from homeassistant.helpers import device_registry as dr
-        dev = dr.async_get(self.hass).async_get(dev_id) if dev_id else None
-        self.pump_name = dev.model or dev.name if dev else None
+class WeheatHost(Protocol):
+    """What the Weheat side needs of the manager: no more."""
+    hass: Any
+    entry: Any
+    weheat: cweheat.Weheat                   # read and replaced
+    ent: dict[str, str]                      # the unit's entities by role (from resolve)
+    read: Any                                # entity states as numbers (reader.py)
+    card: Any                                # card.login_refused(t): Weheat refused the login
+    care: Any                                # care.notify_user
+    curve_advice: Any                        # written: the heating curve advice
+
+    @property
+    def conf(self) -> dict: ...
+    @property
+    def pump(self) -> Any: ...
+    def settings(self) -> Any: ...
+    def event(self, kind: str, **data: Any) -> None: ...
+    def spawn(self, coro, name: str, background: bool = True) -> Any: ...
+    def _notify(self) -> None: ...
+    def _resolve_pump(self) -> None: ...
+    async def async_save(self) -> None: ...
+    async def _async_save_history(self) -> None: ...
+    learner: Any                             # learner.async_learn
+
+
+def _now_iso() -> str:
+    return dt_util.now().isoformat(timespec="seconds")
+
+
+class WeheatSync:
+    ISSUE_TEXTS: dict[str, str] = {}        # a repair notice's text when not its own key (QuattSync: Quatt's words)
+
+    def __init__(self, host: WeheatHost) -> None:
+        self.host = host
+        self.importing = False
+
+    # ------------------------------------------------------------ the entities, the meters, the store
+    def resolve(self) -> tuple[dict[str, str], str | None]:
+        """The Weheat integration's entities of the chosen heat pump by role (const.WEHEAT, by their translation_key),
+        and the heat pump's name."""
+        h = self.host
+        reg = er.async_get(h.hass)
+        dev_id = h.conf.get(CONF_HEAT_PUMP)
+        dev = dr.async_get(h.hass).async_get(dev_id) if dev_id else None
+        # a child device (a sub-device of a device) has no model of its own: getattr gives what DeviceEntry would
+        name = getattr(dev, "model", None) or dev.name if dev else None
         by_key = {e.translation_key: e.entity_id for e in er.async_entries_for_device(reg, dev_id, include_disabled_entities=False)} if dev_id else {}
-        self.ent = {role: by_key[key] for role, key in WEHEAT.items() if key in by_key}
+        return {role: by_key[key] for role, key in WEHEAT.items() if key in by_key}, name
 
-    def _brand_load(self, data: dict) -> None:
-        self.weheat_last = data.get("weheat_last") or self._weheat_last_from_events()
-        self.weheat_settings = data.get("weheat_settings") or {}
-        self.weheat_pump = data.get("weheat_pump") or {}
+    def found(self) -> bool:
+        """The heat pump's entities are there (else a repair notice)."""
+        return bool(self.host.ent)
 
-    def _brand_save(self) -> dict:
-        return {"weheat_settings": self.weheat_settings, "weheat_pump": self.weheat_pump, "weheat_last": self.weheat_last}
+    def pump_state(self) -> str | None:
+        """The unit's state as the Weheat integration gives it (Roost's words are Weheat's)."""
+        st = self.host.read.state(self.host.ent.get("state"))
+        return st.state if st else None
 
-    def _elec_since_last(self, t: float) -> float | None:
-        """Heating electricity (kWh) since the last tick, from the unit's own meters."""
-        # every meter the unit has must read: one missing would make the sum drop, and its return look like new use
-        parts = [self._num(self.ent.get(k)) for k in ("elec", "elec_defrost") if self.ent.get(k)]
-        if not parts or any(v is None for v in parts):
-            return None
-        e = sum(parts)
-        d = e - self._last_elec if e and self._last_elec is not None and 0 <= e - self._last_elec < 5 else None
-        if e:
-            self._last_elec = e
-        return d
+    def elec_parts(self, t: float) -> list[float | None]:
+        """The readings of each electricity meter of the unit (core/meters.count_cost)."""
+        h = self.host
+        return [h.read.num(h.ent.get(k)) for k in ("elec", "elec_defrost") if h.ent.get(k)]
 
-    def boiler_type(self) -> int | None:
-        return self.weheat_pump.get("boiler_type")
+    def track(self, t: float) -> None:
+        """Each tick: nothing to count of its own (Weheat's logs have the seconds per state)."""
 
-    def curve_settings(self) -> dict:
-        """How the unit is controlled and the heating curve it has (Weheat), for the heating curve sensor."""
-        w = self.weheat_settings or {}
-        return {"control": w.get("control"), "current": w.get("curve"), "settings_at": w.get("at")}
+    def restore(self, data: dict, hist: dict, events: Any) -> cweheat.Weheat:
+        return cweheat.Weheat.restore(data, hist, events)
+
+    def stored(self) -> dict:
+        return self.host.weheat.stored()
+
+    def stored_history(self) -> dict:
+        return self.host.weheat.stored_history()
 
     # ------------------------------------------------------------ the first run
-    async def _async_before_first_run(self) -> None:
-        if not self.entry.data.get("token"):
-            self._ask_login("not logged in to Weheat yet")     # installed before 0.5.3, or setup without a login
+    def check_login(self) -> None:
+        if not self.host.entry.data.get("token"):
+            self.ask_login("not logged in to Weheat yet")     # installed before 0.5.3, or setup without a login
 
-    async def _async_first_pump_info(self) -> None:
-        if not self.weheat_pump:
-            await self._async_pump_info()
+    async def async_first_pump_info(self) -> None:
+        if not self.host.weheat.pump:
+            await self.async_pump_info()
 
-    def _start_import(self) -> bool:
+    def start_import(self) -> bool:
         """The import to start (or carry on with) after the first run. False: none."""
-        if not self.import_info.get("done") and self.import_info.get("oldest"):
+        h = self.host
+        info = h.weheat.import_info
+        if not info.get("done") and info.get("oldest"):
             # an import in months was cut off by a restart: carry on with the older months
-            self.spawn(self.async_import(IMPORT_DAYS), "weheat import (resumed)")
-        elif self.import_info.get("done") and self.import_info.get("fields", 1) < WEHEAT_FIELDS:
+            h.spawn(self.async_import(WEHEAT_IMPORT_DAYS), "weheat import (resumed)")
+        elif info.get("done") and info.get("fields", 1) < WEHEAT_FIELDS:
             # imported by an older version: read the hourly logs again for the newer fields (setpoint, flow
             # temperature); the energy per hour is there already
-            self.spawn(self.async_import(IMPORT_DAYS, logs_only=True), "weheat import (new fields)")
-        elif self.conf.get(CONF_IMPORT_ON_SETUP) and not self.import_info.get("done"):
-            self.spawn(self.async_import(IMPORT_DAYS), "weheat import")
+            h.spawn(self.async_import(WEHEAT_IMPORT_DAYS, logs_only=True), "weheat import (new fields)")
+        elif h.conf.get(CONF_IMPORT_ON_SETUP) and not info.get("done"):
+            h.spawn(self.async_import(WEHEAT_IMPORT_DAYS), "weheat import")
         else:
             return False
         return True
 
     # ------------------------------------------------------------ the Weheat login and history
-    def _weheat_last_from_events(self) -> dict[str, float]:
-        """The last Weheat call per kind, from the event log (stored by versions before weheat_last was kept)."""
-        last: dict[str, float] = {}
-        for e in self.events:
-            if e.get("kind") == "weheat_call" and e.get("endpoint") in ("logs", "energy"):
-                try:
-                    last[e["endpoint"]] = datetime.fromisoformat(e["t"]).timestamp()
-                except (KeyError, TypeError, ValueError):
-                    pass
-        return last
 
-    def _weheat_login(self) -> tuple[str | None, str | None]:
+    def login(self) -> tuple[str | None, str | None]:
         """(Weheat heat pump id, config entry whose login reads the API: Roost's own)."""
-        pump, _ = heat_pump_id(self.hass, self.conf.get(CONF_HEAT_PUMP))
-        return pump, self.entry.entry_id
+        h = self.host
+        pump, _ = heat_pump_id(h.hass, h.conf.get(CONF_HEAT_PUMP))
+        return pump, h.entry.entry_id
 
-    def _ask_login(self, why: str) -> None:
+    def ask_login(self, why: str) -> None:
         """No Weheat login, or Weheat refused it: Home Assistant shows 'Reconfigure / re-authenticate' for Roost."""
-        self.event("login_needed", why=why[:200])
-        self._notify_user("login")
-        self.entry.async_start_reauth(self.hass)
+        h = self.host
+        h.event("login_needed", why=why[:200])
+        h.card.login_refused(time.time())
+        h.care.notify_user("login")
+        h.entry.async_start_reauth(h.hass)
 
-    def _merge_weheat(self, rows: dict[int, dict]) -> None:
-        history.merge_hours(self._pump_hours, rows)
-
-    def _energy_before(self, ts: float) -> bool:
-        """Most hours of the month before ts have their energy already (an import adding fields, not a first one)."""
-        month = [v for t, v in self._pump_hours.items() if ts - 31 * 86400 <= t < ts]
-        return len(month) > 24 * 7 and sum(1 for v in month if "q" in v) > 0.8 * len(month)
+    def merge(self, rows: dict[int, dict]) -> None:
+        self.host.weheat = cweheat.merge(self.host.weheat, rows)
 
     def import_progress(self) -> tuple[int, int, datetime | None]:
         """A running Weheat import: months in, months in all, expected end (local time)."""
-        i = self.import_info
+        i = self.host.weheat.import_info
         if not self.importing:
             return i.get("months_done", i.get("months", 0)), i.get("months", 0), None
         end = check.import_done_at(i, dt_util.now().timestamp(), logs_only=bool(i.get("logs_only")))
         return i.get("months_done", 0), i.get("months", 0), dt_util.as_local(datetime.fromtimestamp(end, tz=timezone.utc))
 
-    async def _async_refresh_pump(self) -> None:
+    def _set(self, **changes: Any) -> None:
+        self.host.weheat = replace(self.host.weheat, **changes)
+
+    async def async_refresh(self) -> None:
         """The hours since the last import, from Weheat (read-only), so learning and the self-check use the unit's own
         meters and states. Skipped quietly when the Weheat login is not available."""
-        pump, weheat_entry = self._weheat_login()
+        h = self.host
+        pump, weheat_entry = self.login()
         if not pump or not weheat_entry:
             return
-        got = await async_settings(self.hass, weheat_entry, pump)          # how it is controlled, its heating curve
+        got = await async_settings(h.hass, weheat_entry, pump)          # how it is controlled, its heating curve
         if got is not None:
-            self.weheat_settings = {**got, "at": dt_util.now().isoformat(timespec="seconds")}
-        await self._async_pump_info()
-        if not self.import_info.get("done") or not self._pump_hours or self.importing:
+            self._set(settings={**got, "at": _now_iso()})
+        await self.async_pump_info()
+        w = h.weheat
+        if not w.import_info.get("done") or not w.hours or self.importing:
             return
         end = dt_util.utcnow().replace(minute=0, second=0, microsecond=0)
-        start = max(end - timedelta(days=30), datetime.fromtimestamp(max(self._pump_hours) - 3 * 3600, tz=timezone.utc))
+        start = max(end - timedelta(days=30), datetime.fromtimestamp(max(w.hours) - 3 * 3600, tz=timezone.utc))
         try:
-            logs, energy, calls = await async_fetch_history(self.hass, weheat_entry, pump, start, end,
-                                                            note=lambda **k: self.event("weheat_call", **k),
-                                                            last_calls=self.weheat_last)
-            self.event("weheat_refresh", calls=calls, hours=len(logs))
+            logs, energy, calls = await async_fetch_history(h.hass, weheat_entry, pump, start, end,
+                                                            note=lambda **k: h.event("weheat_call", **k),
+                                                            last_calls=w.last)
+            h.event("weheat_refresh", calls=calls, hours=len(logs))
         except WeheatLoginNeeded as err:
-            self._ask_login(str(err))
+            self.ask_login(str(err))
             return
         except Exception as err:  # noqa: BLE001 - learn with what there is
             _LOGGER.debug("Roost: Weheat refresh skipped: %s", err)
             return
-        self._merge_weheat(history.weheat_hours(logs, energy))
-        await self._async_save_history()
+        self.merge(history.weheat_hours(logs, energy))
+        await h._async_save_history()
 
-    async def _async_pump_info(self) -> None:
+    async def async_pump_info(self) -> None:
         """The unit's fixed data from Weheat (model, gas boiler, hot water tank); kept as it was when Weheat does not
         answer."""
-        pump, weheat_entry = self._weheat_login()
+        h = self.host
+        pump, weheat_entry = self.login()
         if not pump or not weheat_entry:
             return
-        got = await async_pump_info(self.hass, weheat_entry, pump)
+        got = await async_pump_info(h.hass, weheat_entry, pump)
         if got is not None:
-            was = self.hybrid
-            self.weheat_pump = {**got, "at": dt_util.now().isoformat(timespec="seconds")}
-            if self.hybrid != was:
-                self.event("hybrid", hybrid=self.hybrid, boiler_type=got.get("boiler_type"), hours=self.boiler_hours)
+            was = cweheat.hybrid(h.weheat)
+            self._set(pump={**got, "at": _now_iso()})
+            if cweheat.hybrid(h.weheat) != was:
+                h.event("hybrid", hybrid=cweheat.hybrid(h.weheat), boiler_type=got.get("boiler_type"), hours=h.weheat.boiler_hours)
 
-    async def async_import(self, days: int = IMPORT_DAYS, logs_only: bool = False) -> None:
+    async def async_import(self, days: int = WEHEAT_IMPORT_DAYS, logs_only: bool = False) -> None:
         """Read the heat pump's history from Weheat (read-only), then learn. logs_only: the hours are there already
         (with their energy), only fields of the hourly logs are new: no energy logs, so a year takes half an hour
         instead of hours."""
+        h = self.host
         if self.importing:
             return
-        pump, weheat_entry = self._weheat_login()
+        pump, weheat_entry = self.login()
         if not pump or not weheat_entry:
-            self.import_info = {"status": "no Weheat heat pump found"}
+            self._set(import_info={"status": "no Weheat heat pump found"})
             return
         self.importing = True
-        prev = self.import_info if not self.import_info.get("done") and self.import_info.get("oldest") else None
-        if prev and prev.get("fields_reading") != WEHEAT_FIELDS:
-            # cut off by an update that reads more fields: the months done lack them, so start again from the newest;
-            # the hourly logs only when the hours have their energy already
-            logs_only = logs_only or self._energy_before(datetime.fromisoformat(prev["oldest"]).timestamp())
-            prev = None
-        end = datetime.fromisoformat(prev["oldest"]) if prev else dt_util.utcnow().replace(minute=0, second=0, microsecond=0)
-        start = datetime.fromisoformat(prev["from"]) if prev else end - timedelta(days=days)
-        if prev and not logs_only:
-            # carrying on after a restart: logs only when it was, or when the older hours have their energy already
-            logs_only = bool(prev.get("logs_only")) or self._energy_before(end.timestamp())
-        self.import_info = {"status": "importing", "from": start.isoformat(), "to": (prev or {}).get("to", end.isoformat()),
-                            "logs_only": logs_only, "fields_reading": WEHEAT_FIELDS,
-                            "oldest": end.isoformat(), "months_done": (prev or {}).get("months_done", 0),
-                            "months": max(1, round((end - start).days / 31) + (prev or {}).get("months_done", 0)),
-                            "hours": (prev or {}).get("hours", 0)}
-        self._notify()
-        learned_once = bool(prev)
+        w = h.weheat
+        plan = cweheat.plan_import(w.import_info, w.hours, days, logs_only,
+                                   dt_util.utcnow().replace(minute=0, second=0, microsecond=0), WEHEAT_FIELDS)
+        self._set(import_info=plan.info)
+        h._notify()
+        learned_once = plan.resumed
 
         async def on_month(logs: list, energy: list, oldest: datetime) -> None:
             nonlocal learned_once
             rows = history.weheat_hours(logs, energy)
-            self._merge_weheat(rows)
-            await self._async_save_history()
-            info = self.import_info
-            info.update(oldest=oldest.isoformat(), months_done=info["months_done"] + 1, hours=info["hours"] + len(rows),
-                        at=dt_util.now().isoformat(timespec="seconds"))
-            await self.async_save()                 # a restart carries on from here
-            self._notify()
+            self.merge(rows)
+            await h._async_save_history()
+            self._set(import_info=cweheat.month_done(h.weheat.import_info, oldest, len(rows), _now_iso()))
+            await h.async_save()                 # a restart carries on from here
+            h._notify()
             if not learned_once:                    # the newest month is in: learn from it now, the rest follows
                 learned_once = True
-                self.spawn(self.async_learn(), "learning after the first month")
+                h.spawn(h.learner.async_learn(), "learning after the first month")
         try:
-            calls = await async_fetch_months(self.hass, weheat_entry, pump, start, end, on_month,
-                                             lambda **k: self.event("weheat_call", **k), self.weheat_last,
-                                             energy_logs=not logs_only)
-            info = self.import_info
-            first = min(self._pump_hours) if self._pump_hours else None
-            self.event("import", hours=info["hours"], calls=calls, months=info["months_done"])
-            self.import_info = {"status": "done", "done": True, "fields": WEHEAT_FIELDS, "hours": info["hours"], "calls": calls,
-                                "months": info["months_done"],
-                                "from": first and datetime.fromtimestamp(first, tz=timezone.utc).isoformat(),
-                                "to": info["to"], "at": dt_util.now().isoformat(timespec="seconds")}
+            calls = await async_fetch_months(h.hass, weheat_entry, pump, plan.start, plan.end, on_month,
+                                             lambda **k: h.event("weheat_call", **k), w.last,
+                                             energy_logs=not plan.logs_only)
+            info, hours = h.weheat.import_info, h.weheat.hours
+            first = min(hours) if hours else None
+            h.event("import", hours=info["hours"], calls=calls, months=info["months_done"])
+            self._set(import_info=cweheat.import_done(info, calls, WEHEAT_FIELDS, _now_iso(),
+                                                      first and datetime.fromtimestamp(first, tz=timezone.utc).isoformat()))
         except WeheatUnavailable as err:
-            self.import_info.update(status=f"waiting for the Weheat login ({err})")        # keeps how far it got
-            self.event("import_waiting", error=str(err)[:200])
+            # keeps how far it got
+            self._set(import_info={**h.weheat.import_info, "status": f"waiting for the Weheat login ({err})"})
+            h.event("import_waiting", error=str(err)[:200])
             if isinstance(err, WeheatLoginNeeded):
-                self._ask_login(str(err))
+                self.ask_login(str(err))
         except Exception as err:  # noqa: BLE001
             _LOGGER.exception("Roost: Weheat import failed")
-            self.import_info.update(status=f"failed: {err}")
-            self.event("error", where="import", error=repr(err)[:200], trace=traceback.format_exc(limit=4)[-800:])
+            self._set(import_info={**h.weheat.import_info, "status": f"failed: {err}"})
+            h.event("error", where="import", error=repr(err)[:200], trace=traceback.format_exc(limit=4)[-800:])
         finally:
             self.importing = False
-        await self.async_save()
-        if self.import_info.get("done"):
-            await self.async_learn()
-        self._notify()
+        await h.async_save()
+        if h.weheat.import_info.get("done"):
+            await h.learner.async_learn()
+        h._notify()
 
-    async def _async_curve(self, rows: list) -> None:
+    async def async_curve(self, rows: list) -> None:
         """The heating curve advice from the house's heat loss, the emitters and the unit's flow temperatures (nightly,
         after learning). Kept as it was when there is too little data."""
-        if not self.weheat_settings:                    # not asked yet (first night after an update): ask now
-            pump, weheat_entry = self._weheat_login()
-            got = await async_settings(self.hass, weheat_entry, pump) if pump and weheat_entry else None
+        h = self.host
+        if not h.weheat.settings:                    # not asked yet (first night after an update): ask now
+            pump, weheat_entry = self.login()
+            got = await async_settings(h.hass, weheat_entry, pump) if pump and weheat_entry else None
             if got is not None:
-                self.weheat_settings = {**got, "at": dt_util.now().isoformat(timespec="seconds")}
-        flows = curve.flows_from_hours(self._pump_hours)
-        adv = await self.hass.async_add_executor_job(curve.advise, rows, flows, self.conf.get(CONF_EMITTER, "floor"),
-                                                     self.settings().comfort, self.pump.q_min or 0.0, curve.WEHEAT_X,
-                                                     curve.opentherm_from_hours(self._pump_hours))
+                self._set(settings={**got, "at": _now_iso()})
+        hours = h.weheat.hours
+        flows = curve.flows_from_hours(hours)
+        adv = await h.hass.async_add_executor_job(curve.advise, rows, flows, curve.emitter_profile(h.conf)[1],
+                                                  h.settings().comfort, h.pump.q_min or 0.0, curve.WEHEAT_X,
+                                                  curve.opentherm_from_hours(hours))
         if adv is not None:
-            self.curve_advice = adv
+            h.curve_advice = adv

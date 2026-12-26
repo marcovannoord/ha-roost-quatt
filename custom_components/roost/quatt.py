@@ -189,7 +189,7 @@ def hours_from_stats(stats: dict[str, dict[int, dict]], kw: dict[str, float], st
             h["standby_e"] = round(min(e, idle), 4)
         out[t] = h
     for t, h in out.items():
-        def mean(role: str) -> float | None:
+        def mean(role: str, t: int = t) -> float | None:
             return ((stats.get(role) or {}).get(t) or {}).get("mean")
         flow, ret = _temp(mean("water_out")), _temp(mean("water_in"))
         if flow is not None and h["heating_s"] > 0:
@@ -229,7 +229,7 @@ class LiveHour:
         self.seen_s = 0.0
 
     def state(self) -> list:
-        """The hour in progress, saved so a restart within it goes on counting (see manager._acc_state)."""
+        """The hour in progress, saved so a restart within it goes on counting (see quatt_sync.QuattSync.stored)."""
         return [self.hour, round(self.heating_s), round(self.boiler_s), round(self.seen_s)]
 
     def restore(self, d: list | None) -> None:
@@ -283,10 +283,10 @@ def pmax_line(samples: list[tuple[float, float]]) -> tuple[float, float, float, 
         if kw is not None and kw > 0 and -30.0 < t < 40.0:
             bins.setdefault(int(t // RATED_BIN), []).append(kw)
     pts = []
-    for b, v in bins.items():
+    for bin_, v in bins.items():
         if len(v) >= RATED_MIN_HOURS:
             v.sort()
-            pts.append(((b + 0.5) * RATED_BIN, v[len(v) // 2]))
+            pts.append(((bin_ + 0.5) * RATED_BIN, v[len(v) // 2]))
     if len(pts) < RATED_MIN_BINS:
         return None
     ys = [y for _, y in pts]

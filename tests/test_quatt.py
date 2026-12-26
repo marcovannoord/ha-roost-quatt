@@ -168,12 +168,15 @@ def test_every_role_the_code_reads_is_mapped_for_its_brand():
     src = os.path.join(os.path.dirname(__file__), "..", "custom_components", "roost", "*.py")
     weheat, ours = set(load("const").WEHEAT), set(quatt.QUATT)
     allowed = {"weheat_sync.py": weheat, "quatt_sync.py": ours}
+    # decided: parts a Weheat has and a Quatt does not; the shared code reads them only when there (no entity: None)
+    weheat_only = {"elec_indoor", "heater", "dhw_top"}
+    assert weheat_only <= weheat and not weheat_only & ours
     seen = 0
     for path in glob.glob(src):
         text = open(path, encoding="utf-8").read()
         used = set(re.findall(r"\bent\.get\(\"([a-z0-9_]+)\"\)", text)) | set(re.findall(r"\bent\[\"([a-z0-9_]+)\"\]", text))
         seen += len(used)
-        ok = allowed.get(os.path.basename(path), weheat & ours)
+        ok = allowed.get(os.path.basename(path), weheat & ours | weheat_only)
         assert used <= ok, (os.path.basename(path), sorted(used - ok))
     assert seen
 

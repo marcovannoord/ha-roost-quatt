@@ -2,10 +2,10 @@
 meter, the seconds of heating Roost counts itself, and no Weheat login anywhere."""
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import timedelta
 
 import pytest
-from homeassistant import config_entries
 from homeassistant.core import HomeAssistant
 from homeassistant.data_entry_flow import FlowResultType
 from homeassistant.helpers import config_entry_oauth2_flow, device_registry as dr
@@ -13,9 +13,10 @@ from homeassistant.util import dt as dt_util
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
 from custom_components.roost.diagnostics import async_get_config_entry_diagnostics
-from custom_components.roost.manager import QuattManager
+from custom_components.roost.quatt_sync import QuattSync
+from custom_components.roost.weheat_sync import WeheatSync
 
-from .conftest import PRICE, THERMOSTAT, local_noon
+from .conftest import PRICE, THERMOSTAT
 from .test_config_flow import COMFORT, start
 
 DOMAIN = "roost"
@@ -29,7 +30,7 @@ async def test_setup_the_quatt_way(hass: HomeAssistant, quatt: str, current_requ
     r = await hass.config_entries.flow.async_configure(r["flow_id"], {"name": "Roost", "heat_pump": quatt, "thermostat": THERMOSTAT,
                                                                        "import_weheat_history": False})
     assert r["type"] is FlowResultType.FORM and r["step_id"] == "house"
-    r = await hass.config_entries.flow.async_configure(r["flow_id"], {"emitter": "floor", "use_bag": False})
+    r = await hass.config_entries.flow.async_configure(r["flow_id"], {"emitters": ["floor"], "use_bag": False})
     r = await hass.config_entries.flow.async_configure(r["flow_id"], {"price_mode": "sensor", "import_price": PRICE})
     r = await hass.config_entries.flow.async_configure(r["flow_id"], {"has_solar": False, "has_battery": False})
     r = await hass.config_entries.flow.async_configure(r["flow_id"], COMFORT)
@@ -63,13 +64,13 @@ async def test_options_keep_the_brand_in_the_data(hass: HomeAssistant, quatt_ent
 
 async def test_setup_finds_the_quatt_sensors_and_plans(hass: HomeAssistant, quatt_entry) -> None:
     m = quatt_entry.runtime_data
-    assert isinstance(m, QuattManager) and m.brand == "quatt"
+    assert isinstance(m.wh, QuattSync) and m.brand == "quatt"
     assert {"state", "power_out", "power_in", "outdoor", "water_setpoint", "water_out", "power_in_hp2"} <= set(m.ent)
     assert m.pump_name == "Quatt Duo" and m.pump.source.startswith("profile quatt_duo")
     assert m.ent["water_out"].endswith("heatpump_2_hp2_temperaturewaterout")      # the Duo's second unit feeds the house
     st = next(s for s in hass.states.async_all("sensor") if s.entity_id.endswith("planned_setpoint"))
     assert st.state not in ("unknown", "unavailable") and len(st.attributes["plan"]) == 24
-    assert "quatt_missing" not in m.health.issues
+    assert "weheat_missing" not in m.health.issues                      # the heat pump's entities are found
     assert [d.model for d in dr.async_entries_for_config_entry(dr.async_get(hass), quatt_entry.entry_id)] == ["Heating planner for Quatt"]
 
 
@@ -106,41 +107,40 @@ def _heating(hass, m, watts) -> None:
 
 
 async def test_electricity_from_the_power_while_heating(hass, quatt_entry):
-    """3 kW for 20 minutes is 1 kWh; at most 10 minutes count per run; a power reading briefly unavailable adds
-    nothing, and its return adds only the time since the last run (not the gap)."""
+    """3 kW for 20 minutes is 1 kWh; at most 10 minutes count per tick; a power reading briefly unavailable adds
+    nothing, and its return adds only the time since the last tick (not the gap)."""
     m = quatt_entry.runtime_data
     now = dt_util.as_utc(dt_util.now().replace(hour=11, minute=0, second=0, microsecond=0))   # an hour on: the same day
     t = now.timestamp()
-    m._cost_day = dt_util.as_local(now).date().isoformat()
-    before = m.kwh_today
+    m.meters = replace(m.meters, cost_day=dt_util.as_local(now).date().isoformat())
     _heating(hass, m, 3000)
-    m._last_tick = t - 600
+    m.wh._elec_at = t - 660
+    m._count_cost(now - timedelta(minutes=10))          # the meter Roost counts from (a first reading counts nothing)
+    before = m.meters.kwh_today
     m._count_cost(now)
-    m._last_tick = t
     m._count_cost(now + timedelta(minutes=10))
-    assert m.kwh_today - before == pytest.approx(1.0)
-    before = m.kwh_today
+    assert m.meters.kwh_today - before == pytest.approx(1.0)
+    before = m.meters.kwh_today
     _heating(hass, m, None)
-    m._last_tick = t + 600
     m._count_cost(now + timedelta(minutes=12))
-    assert m.kwh_today == before
+    assert m.meters.kwh_today == before
     _heating(hass, m, 1200)
-    m._last_tick = t + 3600 - 120
+    m.wh._elec_at = t + 3600 - 120
     m._count_cost(now + timedelta(hours=1))
-    assert m.kwh_today - before == pytest.approx(1.2 * 120 / 3600)
+    assert m.meters.kwh_today - before == pytest.approx(1.2 * 120 / 3600)
 
 
 async def test_standby_is_not_heating_electricity(hass, quatt_entry):
     """A Quatt standing still takes ~10 W: not counted as heating, as a heat pump's own meter for heating does."""
     m = quatt_entry.runtime_data
     now = dt_util.utcnow()
-    m._cost_day = dt_util.as_local(now).date().isoformat()
+    m.meters = replace(m.meters, cost_day=dt_util.as_local(now).date().isoformat())
     hass.states.async_set(m.ent["state"], "0")
     hass.states.async_set(m.ent["power_in"], "12", {"device_class": "power", "unit_of_measurement": "W"})
-    m._last_tick = now.timestamp() - 120
-    before = m.kwh_today
+    m.wh._elec_at = now.timestamp() - 120
+    before = m.meters.kwh_today
     m._count_cost(now)
-    assert m.kwh_today == before
+    assert m.meters.kwh_today == before
 
 
 async def test_the_seconds_of_heating_are_counted_and_kept(hass, quatt_entry):
@@ -148,32 +148,31 @@ async def test_the_seconds_of_heating_are_counted_and_kept(hass, quatt_entry):
     m = quatt_entry.runtime_data
     hour = int(dt_util.utcnow().timestamp() // 3600 * 3600) - 7200
     _heating(hass, m, 3000)
-    m._live.hour = None
-    m._last_tick = None
-    m._track_live(hour)
-    for k in range(1, 16):                       # half an hour heating, then standing still
-        m._last_tick = hour + (k - 1) * 120
-        m._track_live(hour + k * 120)
+    m.wh.live.hour = None
+    m.wh._live_at = None
+    for k in range(0, 16):                       # half an hour heating, then standing still
+        m.wh.track(hour + k * 120)
     hass.states.async_set(m.ent["state"], "0")
     for k in range(16, 31):                      # the last tick is in the next hour: it closes this one
-        m._last_tick = hour + (k - 1) * 120
-        m._track_live(hour + k * 120)
-    secs = m._pump_hours[hour]["heating_s_live"]
-    assert 1700 < secs < 1900 and m.live_hours[hour]["heating_s_live"] == secs     # scaled to the whole hour
-    assert str(hour) in m._brand_save()["live_hours"]
+        m.wh.track(hour + k * 120)
+    secs = m.weheat.hours[hour]["heating_s_live"]
+    assert 1700 < secs < 1900 and m.wh.live_hours[hour]["heating_s_live"] == secs     # scaled to the whole hour
+    assert str(hour) in m.wh.stored()["live_hours"]
 
 
-async def test_a_restart_within_the_hour_keeps_the_heating_seconds(hass, quatt_entry):
+async def test_a_restart_keeps_the_heating_seconds_and_the_meter(hass, quatt_entry):
+    """The hour in progress (seconds per state) and the electricity counted up are in the small store: after a restart
+    Roost counts on from them."""
     m = quatt_entry.runtime_data
-    t = local_noon().timestamp() + 600            # well within the hour: t + 60 too
-    hour = int(t // 3600 * 3600)
-    m._acc_hour = hour
-    m._live.hour, m._live.heating_s, m._live.boiler_s, m._live.seen_s = hour, 900.0, 0.0, 1500.0
-    saved = m._acc_state()
-    m._live.hour, m._live.heating_s, m._live.seen_s = None, 0.0, 0.0
-    m._restore_acc(saved, t + 60)
-    assert m._live.hour == hour and m._live.heating_s == 900.0 and m._live.seen_s == 1500.0
-    assert m._last_elec is None                       # a Quatt has no meter reading
+    hour = int(dt_util.utcnow().timestamp() // 3600 * 3600)
+    m.wh.live.hour, m.wh.live.heating_s, m.wh.live.boiler_s, m.wh.live.seen_s = hour, 900.0, 0.0, 1500.0
+    m.wh.elec_kwh = 12.5
+    saved = m.wh.stored()
+    other = QuattSync(m)
+    w = other.restore(saved, {"pump": {str(hour - 3600): {"q": 1.0, "e": 0.3}}}, [])
+    assert other.live.hour == hour and other.live.heating_s == 900.0 and other.live.seen_s == 1500.0
+    assert other.elec_kwh == 12.5 and w.hours[hour - 3600] == {"q": 1.0, "e": 0.3}
+    assert w.settings == {"control": "opentherm"} and not w.pump      # no settings or fixed data from a cloud
 
 
 async def test_the_quatt_missing_notice(hass, quatt_entry):
@@ -183,26 +182,24 @@ async def test_the_quatt_missing_notice(hass, quatt_entry):
     m = quatt_entry.runtime_data
     ent = dict(m.ent)
     m.ent = {k: v for k, v in ent.items() if k != "power_in"}
-    m._check_health(dt_util.utcnow().timestamp())
-    issue = ir.async_get(hass).async_get_issue(DOMAIN, f"{quatt_entry.entry_id}_quatt_missing")
+    m.notices.check(dt_util.utcnow().timestamp())
+    issue = ir.async_get(hass).async_get_issue(DOMAIN, f"{quatt_entry.entry_id}_weheat_missing")
     assert issue is not None and issue.translation_key == "quatt_missing"
     m.ent = ent
-    m._check_health(dt_util.utcnow().timestamp())
-    assert ir.async_get(hass).async_get_issue(DOMAIN, f"{quatt_entry.entry_id}_quatt_missing") is None
+    m.notices.check(dt_util.utcnow().timestamp())
+    assert ir.async_get(hass).async_get_issue(DOMAIN, f"{quatt_entry.entry_id}_weheat_missing") is None
 
 
 async def test_weheat_and_quatt_side_by_side(hass: HomeAssistant, weheat: str, quatt: str, climate_calls) -> None:
-    """Two heat pumps in one Home Assistant: each entry gets the manager of its brand; an entry from before the brand
-    was asked is a Weheat one."""
+    """Two heat pumps in one Home Assistant: each entry gets the heat pump side of its brand; an entry from before the
+    brand was asked is a Weheat one."""
     from homeassistant.setup import async_setup_component
-
-    from custom_components.roost.manager import WeheatManager
 
     from .conftest import setup_roost
 
     assert await async_setup_component(hass, "websocket_api", {})
     old = await setup_roost(hass, weheat)
     new = await setup_roost(hass, quatt, data={"brand": "quatt"})
-    assert isinstance(old.runtime_data, WeheatManager) and old.runtime_data.brand == "weheat"
-    assert isinstance(new.runtime_data, QuattManager)
+    assert isinstance(old.runtime_data.wh, WeheatSync) and old.runtime_data.brand == "weheat"
+    assert isinstance(new.runtime_data.wh, QuattSync)
     assert "elec" in old.runtime_data.ent and "power_in_hp2" in new.runtime_data.ent

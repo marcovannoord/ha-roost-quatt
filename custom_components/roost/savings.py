@@ -12,6 +12,7 @@ ENERGY_ABS_KWH = 0.5
 ENERGY_REL = 0.25
 ROOM_MAE_K = 0.5
 COMFORT_TOLERANCE_CH = 0.05
+CALIB_LIMIT_KW = 1.5      # the most heat (kW) a day's calibration may add to or take from the house (planner)
 OBSERVED_S = 3000          # seconds of an hour Roost must have seen for its measurements to count
 
 
@@ -53,6 +54,10 @@ complete local day; UTC timestamps distinguish the repeated hour when daylight s
     actual = sum(metered)
     simulated = breakdown.get("kwh", 0)
     valid_simulation = number(simulated) and simulated >= 0
+    # the entries hold the heat pump's own meter; the replay also counts the indoor unit's pumps (another meter)
+    indoor = breakdown.get("indoor_kwh")
+    if valid_simulation and number(indoor):
+        simulated = round(max(0.0, simulated - indoor), 3)
     limit = max(ENERGY_ABS_KWH, ENERGY_REL * actual)
     if len(metered) != len(entries) or not entries:
         reasons.append("missing_measurements")
@@ -60,7 +65,7 @@ complete local day; UTC timestamps distinguish the repeated hour when daylight s
         reasons.append("energy_mismatch")
     by_ts = {e["ts"]: e for e in entries}
     errors = []
-    for e, row in zip(entries, breakdown.get("hours", [])):
+    for e, row in zip(entries, breakdown.get("hours", []), strict=False):
         observed = e.get("T_end")
         if observed is None:
             observed = by_ts.get(e["ts"] + 3600, {}).get("T")
@@ -70,14 +75,19 @@ complete local day; UTC timestamps distinguish the repeated hour when daylight s
     if len(errors) < max(1, expected_hours - 1):
         if "missing_measurements" not in reasons:
             reasons.append("missing_measurements")
-    elif mae > ROOM_MAE_K:
+    elif mae is not None and mae > ROOM_MAE_K:
         reasons.append("temperature_mismatch")
+    # the house needed the most the day's calibration may give: the model is too far off to compare with
+    calib = breakdown.get("calib_kw")
+    if isinstance(calib, (int, float)) and number(calib) and abs(calib) >= CALIB_LIMIT_KW - 1e-9:
+        reasons.append("calibration_limit")
     out.update(valid=not reasons, status="validated_estimate" if not reasons else "unreliable",
                reasons=reasons, measured_kwh=round(actual, 3), modeled_kwh=simulated,
                energy_error_kwh=round(simulated - actual, 3) if valid_simulation else None,
                energy_tolerance_kwh=round(limit, 3),
                temperature_mae=None if mae is None else round(mae, 3),
-               temperature_tolerance=ROOM_MAE_K, measured_hours=len(metered), expected_hours=expected_hours,
+               temperature_tolerance=ROOM_MAE_K, calib_kw=calib if number(calib) else None,
+               measured_hours=len(metered), expected_hours=expected_hours,
                context="day_start" if frozen_context else "current_model_fallback")
     return out
 

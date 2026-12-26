@@ -60,6 +60,15 @@ def test_saving_alone_and_settings_and_estimates():
     assert replan.compare(snap(), snap(at=BASE + 1500, saving=0.43), 20.5) is None     # 3 ct: not worth a line
 
 
+def test_learned_values_are_not_the_users_settings():
+    # 24-11-2026: the lowest output and the indoor unit moved every hour and read as "settings changed"
+    old = snap(settings={"comfort": 20.5, "ot_q_min": 2.38, "ot_run_kw": 0.048})
+    new = snap(at=BASE + 1500, saving=0.50, settings={"comfort": 20.5, "ot_q_min": 2.34, "ot_run_kw": 0.057})
+    assert replan.compare(old, new, 20.5)["why"] == ["learned"]
+    new2 = snap(at=BASE + 1500, saving=0.50, settings={"comfort": 21.0, "ot_q_min": 2.34, "ot_run_kw": 0.057})
+    assert replan.compare(old, new2, 20.5)["why"] == ["settings"]
+
+
 def test_unexplained_saving_change_is_no_line_and_a_setpoint_change_names_the_largest_cause():
     """21-10: many lines said only 'recalculated' while the saving jumped 10-20 ct. A saving that moves on its own is
     no line now; a setpoint that changes names the largest cause, also below its threshold."""
@@ -75,5 +84,18 @@ def test_prune_keeps_two_days():
     assert replan.prune(log, BASE) == [{"ts": BASE - 86400}]
 
 
+def test_a_setting_an_update_adds_is_no_change_of_the_users():
+    """28-11-2026: a new setting with its default (ot_start_eur) marked five of seven days 'settings changed'."""
+    chl = load("core.hourlog")
+    ctx = {"settings": {"comfort": 20.0, "ot_q_min": 2.4}, "room_settings": [], "comfort_schedule": None}
+    assert not chl.policy_changed(ctx, {"comfort": 20.0, "ot_q_min": 2.3, "ot_start_eur": 0.05}, [], None)
+    assert chl.policy_changed(ctx, {"comfort": 20.5, "ot_q_min": 2.4}, [], None)
+    # a new setting the user changes the same day still counts (its default stands in for the day's start)
+    assert chl.policy_changed(ctx, {"comfort": 20.0, "ot_start_eur": 0.20}, [], None)
+    # a setting no longer known at all does not
+    assert not chl.policy_changed({**ctx, "settings": {**ctx["settings"], "gone": 1}}, {"comfort": 20.0}, [], None)
+
+
 if __name__ == "__main__":
     run_all(dict(globals()))
+

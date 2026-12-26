@@ -161,8 +161,6 @@ def test_learning_finds_the_window_facade_and_hourly_gains():
             E -= rel
             T += (rel + p["g"] * sol + p["internal"] + cook - He * (T - t_out)) / p["C"]
             rows.append(model.HourRow(ts=ts, T=T0 + rnd.gauss(0, 0.02), T_out=t_out, Q=q, rad=wx[1], wind=3.5, E=q / 3.5))
-    wxs = {}
-
     def eff(ts, facade, vertical):
         d = (ts // 86400) - DAY0
         wx = clear_sky(ts) if d % 3 else (5.0, 0.1, 3.5, 0.0, 0.1)
@@ -182,7 +180,69 @@ def test_starting_values_by_heat_emitter():
     bag = model.starting_values("radiators", {"H": 0.2, "C": 20.0})
     assert bag["H"] == 0.2 and bag["C"] == 14.0                       # storage per m² scaled for radiators
     assert model.starting_values("unknown", None)["lag"] == 1.0
+    assert model.starting_values("floor", {"H": 0.633, "C": 27.4})["H"] == 0.633   # 211 m² from 1890: within the bounds
+    assert model.starting_values("floor", {"H": 2.0})["H"] == model.BOUNDS["H"][1]       # beyond them: moved inside
 
+
+def test_learning_with_a_starting_value_outside_the_bounds():
+    """A tester's 211 m² house from 1890: the building register gave H 0.633 > 0.6, every candidate was refused and
+    the house stayed 'unknown' (no test data) night after night."""
+    start = model.HouseModel(**model.starting_values("floor", {"H": 0.633, "C": 27.4}), source="building register")
+    res = model.learn(simulate_house(TRUE), start, prior={"H": 0.633, "C": 27.4})
+    assert res.adopted, res.reason
+    assert res.model.source == "learned" and res.model.error_t is not None
+    assert abs(res.model.H - TRUE["H"]) / TRUE["H"] < 0.3, res.model
+
+
+def test_learning_a_leaky_old_house():
+    """A large old house losing more than 0.6 kW/K (the bound before 0.9.2): learned near its own H, not held there."""
+    leaky = {**TRUE, "H": 0.75, "C": 30.0}
+    res = model.learn(simulate_house(leaky, winter=False), model.HouseModel(), prior={"H": 0.633, "C": 27.4})
+    assert res.adopted, res.reason
+    assert abs(res.model.H - leaky["H"]) / leaky["H"] < 0.2, res.model
+
+
+
+YEARS = (1900, 1945, 1946, 1964, 1965, 1974, 1975, 1991, 1992, 2005, 2006, 2014, 2015, 2026)
+
+
+def test_every_house_in_the_register_starts_within_bounds():
+    """0.9.2: a large old house started above the bound for H and never learned. Every construction year, floor area
+    and emitter: the start is inside, and the fit can move from it (outside the bounds every fit costs the same)."""
+    building = load("building")
+    rows = simulate_house(TRUE, days=20, winter=True)
+    idx = {r.ts: r for r in rows}
+    days = model.select_days(rows)
+    for year in YEARS:
+        for area in (15, 30, 45, 60, 90, 120, 160, 200, 250, 300, 350, 400, 900):
+            pr = building.prior({"year": year, "area_m2": area, "walls": []})
+            for emitter in ("floor", "radiators", "both"):
+                p = model.starting_values(emitter, pr)
+                assert model.within(p) and not model.out_of_range(p), (year, area, emitter, p)
+                assert model.errors(p, idx, days[-3:]) is not None, (year, area, emitter)
+
+
+def test_every_kind_of_house_learns():
+    """From the register's start values of each age and size, on data of such a house: a model is adopted, with the heat
+    loss nearer the real one than the start (which is 25 % off here)."""
+    building = load("building")
+    for year in (1930, 1960, 1970, 1985, 2000, 2010, 2020):
+        for area in (30, 400):
+            start = model.starting_values("floor", building.prior({"year": year, "area_m2": area, "walls": []}))
+            true = {**TRUE, "H": min(1.15, max(0.05, start["H"] * 1.25)), "C": start["C"]}
+            res = model.learn(simulate_house(true, days=45), model.HouseModel(**start), prior=start)
+            assert res.adopted, (year, area, res.reason)
+            assert abs(res.model.H - true["H"]) <= abs(start["H"] - true["H"]) + 0.005, (year, area, start["H"], res.model.H, true["H"])
+
+
+def test_learning_says_why_it_could_not():
+    rows = simulate_house(TRUE, days=40)
+    days = model.select_days(rows)[-3:]
+    gone = {days[0] * 86400 + 5 * 3600, days[1] * 86400 + 6 * 3600, days[2] * 86400 + 7 * 3600}
+    res = model.learn([r for r in rows if r.ts not in gone], model.HouseModel())
+    assert not res.adopted and "hours missing" in res.reason and "05:00" in res.reason and "07:00" in res.reason, res.reason
+    assert "no test data" not in res.reason
+    assert model.out_of_range({**model.PRIOR, "H": 1.31}) == "H 1.31 (0.04 to 1.2)" and model.out_of_range(model.PRIOR) == ""
 
 
 def test_after_insulating_recent_heating_wins():

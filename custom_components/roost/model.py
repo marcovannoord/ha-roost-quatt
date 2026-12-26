@@ -27,12 +27,15 @@ predicts the last days at least as well as the previous one.
 from __future__ import annotations
 
 import math
+import time
 from dataclasses import asdict, dataclass, field, replace
-from typing import Callable
+from typing import Any, Callable
+
+from .util import fill
 
 WIND_REF = 3.5
 PARAMS = ("C", "H", "g", "lag", "internal", "Hw")
-BOUNDS = {"C": (4.0, 80.0), "H": (0.04, 0.6), "g": (0.0, 15.0), "lag": (0.0, 6.0), "internal": (-0.6, 1.2), "Hw": (-0.02, 0.06)}
+BOUNDS = {"C": (4.0, 80.0), "H": (0.04, 1.2), "g": (0.0, 15.0), "lag": (0.0, 6.0), "internal": (-0.6, 1.2), "Hw": (-0.02, 0.06)}
 # a well-insulated house with floor heating; wide spread: data takes over quickly
 PRIOR = {"C": 20.0, "H": 0.14, "g": 4.0, "lag": 1.0, "internal": 0.0, "Hw": 0.006}
 SPREAD = {"C": 10.0, "H": 0.08, "g": 3.0, "lag": 0.8, "internal": 0.25, "Hw": 0.006}
@@ -57,7 +60,7 @@ def starting_values(emitter: str, building_prior: dict | None) -> dict:
         p["H"] = building_prior.get("H", p["H"])
         if "C" in building_prior:
             p["C"] = round(building_prior["C"] * EMITTER_STORAGE.get(emitter, 1.0), 1)
-    return p
+    return inside(p)
 
 
 @dataclass
@@ -86,11 +89,7 @@ class HouseModel:
 
     @classmethod
     def from_dict(cls, d: dict | None) -> "HouseModel":
-        m = cls()
-        for k, v in (d or {}).items():
-            if hasattr(m, k):
-                setattr(m, k, v)
-        return m
+        return fill(cls(), d)
 
     def internal_at(self, hour: int) -> float:
         """Internal gain in this local hour (hour < 0: unknown, the constant only)."""
@@ -123,10 +122,39 @@ class HourRow:
     T_th: float | None = None     # the thermostat's own room reading
     room_sensor: bool = False     # T comes from a separate room sensor (not the thermostat)
     hour: int = -1                # local hour of the day (-1: not known)
+    Ei: float | None = None       # the indoor unit's electricity (kWh; pumps, control): not in E, nor in the COP
+    Qd: float | None = None       # heat taken back from the house to defrost (kWh, >= 0; Q is net of it)
+    rh: float | None = None       # outdoor relative humidity (%, weather service)
 
 
 def within(p: dict) -> bool:
     return all(BOUNDS[k][0] <= p[k] <= BOUNDS[k][1] for k in PARAMS)
+
+
+def inside(p: dict) -> dict:
+    """Starting values moved into BOUNDS: outside them every fit costs the same (1e12), nothing gets learned and the
+    house stays on its start (the building register gives H above the bound for a large old house)."""
+    return {**p, **{k: min(max(p[k], BOUNDS[k][0]), BOUNDS[k][1]) for k in PARAMS if k in p}}
+
+
+def out_of_range(p: dict) -> str:
+    """The values outside BOUNDS, for a reason someone can act on ("H 1.31 (0.04 to 1.2)"); "" when there are none."""
+    return ", ".join(f"{k} {p[k]:.3g} ({BOUNDS[k][0]:g} to {BOUNDS[k][1]:g})" for k in PARAMS
+                     if not BOUNDS[k][0] <= p[k] <= BOUNDS[k][1])
+
+
+def missing_hours(idx: dict[int, HourRow], days: list[int]) -> str:
+    """Which hours (UTC) keep each of these days from being replayed; "" when a day is complete. A day needs its own 24
+    hours and the first one after it."""
+    out = []
+    for d in days:
+        gone = [h for h in range(25) if d * 86400 + h * 3600 not in idx]
+        if not gone:
+            return ""
+        t = time.gmtime(d * 86400)
+        hours = ", ".join("24:00" if h == 24 else f"{h:02d}:00" for h in gone[:3]) + (f" and {len(gone) - 3} more" if len(gone) > 3 else "")
+        out.append(f"{t.tm_mday:02d}-{t.tm_mon:02d} without {hours}")
+    return "; ".join(out)
 
 
 def replay(p: dict, idx: dict[int, HourRow], days: list[int], extra: Callable[[int], float] | None = None,
@@ -136,7 +164,8 @@ def replay(p: dict, idx: dict[int, HourRow], days: list[int], extra: Callable[[i
     -> (sum of squared °C errors, hours, sum of squared daily balance errors in kW, days)"""
     C, H, g, lag, P, Hw = p["C"], p["H"], p["g"], p["lag"], p["internal"], p["Hw"]
     se = sb = 0.0
-    n = nb = 0
+    n: float = 0
+    nb: float = 0
     for d in days:
         t = d * 86400
         r0 = idx.get(t)
@@ -276,15 +305,15 @@ def default_may_replace(idx: dict[int, HourRow], previous: "HouseModel", test: l
 def fit(idx: dict[int, HourRow], days: list[int], centre: dict, spread: dict = SPREAD, weights: dict[int, float] | None = None) -> dict:
     """Smallest replay error + balance error, with a pull towards `centre`."""
     def cost(x):
-        p = dict(zip(PARAMS, x))
+        p = dict(zip(PARAMS, x, strict=False))
         if not within(p):
             return 1e12
-        se, n, sb, nb = replay(p, idx, days, weights=weights)
+        se, n, sb, _nb = replay(p, idx, days, weights=weights)
         if n == 0:
             return 1e12
         return se / (SIGMA_T ** 2 * 24) + sb / SIGMA_BAL ** 2 + sum(((p[k] - centre[k]) / spread[k]) ** 2 for k in PARAMS)
     x = nelder_mead(cost, [centre[k] for k in PARAMS], [spread[k] * 0.5 for k in PARAMS])
-    return dict(zip(PARAMS, x))
+    return dict(zip(PARAMS, x, strict=False))
 
 
 UNFOLLOWED_K = 1.0     # °C beyond what the heat pump's response explains
@@ -369,7 +398,7 @@ def learn(rows: list[HourRow], previous: HouseModel, eff: Callable[[int, float, 
     """eff(ts, facade, vertical): the sun on that facade in that hour (sun.effective), None: global radiation only.
     local_hour(ts): for the internal gains per hour of the day. prior: starting values that replace the generic house
     (building.prior). facades: the directions with an outside wall (building.facades; None: all)."""
-    base = {**PRIOR, **(prior or {})}
+    base = inside({**PRIOR, **(prior or {})})
     rows = [r for r in rows if 5.0 < r.T < 35.0 and -40.0 < r.T_out < 45.0 and r.Q >= 0]
     days = select_days(rows)
     if len(days) < 7 + TEST_DAYS:
@@ -387,7 +416,7 @@ def learn(rows: list[HourRow], previous: HouseModel, eff: Callable[[int, float, 
     def idx_for(facade: float, vertical: float) -> dict[int, HourRow]:
         key = (facade, vertical) if vertical > 0 and eff else (0.0, 0.0)
         if key not in cache:
-            cache[key] = {r.ts: (replace(r, rad=eff(r.ts, *key)) if key[1] > 0 else r) for r in rows}
+            cache[key] = {r.ts: (replace(r, rad=eff(r.ts, *key)) if key[1] > 0 and eff else r) for r in rows}
         return cache[key]
 
     def extra_for(profile: list[float] | None):
@@ -420,7 +449,12 @@ def learn(rows: list[HourRow], previous: HouseModel, eff: Callable[[int, float, 
         if e:
             scores[name] = e
     if not scores:
-        return LearnResult(previous, False, "no test data")
+        gaps = missing_hours(ix_new, test)
+        if gaps:
+            return LearnResult(previous, False, f"the last {TEST_DAYS} days have hours missing, so no model can be checked on them "
+                               f"(UTC): {gaps}. An hour needs the room temperature, the heat pump's heat meter and the weather")
+        bad = "; ".join(f"{n}: {out_of_range(q)}" for n, q, *_ in options if out_of_range(q))
+        return LearnResult(previous, False, f"values out of range ({bad})" if bad else "no model could be checked on the last days")
     if "default" in scores and len(scores) > 1 and not default_may_replace(ix_new, previous, test):
         del scores["default"]
     if dropped and "previous" in scores and len(scores) > 1:
@@ -431,12 +465,12 @@ def learn(rows: list[HourRow], previous: HouseModel, eff: Callable[[int, float, 
     choice = next(n for n, *_ in options if n in scores and scores[n][2] <= best + MARGIN)
     idx = ix_new
     heating = sum(1 for d in days if heating_day(idx, d))
-    rounded = {k: {"temperature": round(v[0], 3), "balance_kw": round(v[1], 3)} for k, v in scores.items()}
+    rounded: dict[str, Any] = {k: {"temperature": round(v[0], 3), "balance_kw": round(v[1], 3)}
+                               for k, v in scores.items()}
     rounded["sun"] = {f"{f:g}/{v:g}": round(e, 3) for e, f, v in tried if e < 1e9}
     rounded["sun_chosen"] = f"{facade:g}/{vertical:g}"
     if choice in ("new", "recent"):
         if choice == "recent":
-            candidate = recent_p
             final = fit(idx, recent + [d for d in test if d not in recent], centre)
         else:
             final = fit(idx, days, centre, weights=wts)
@@ -464,4 +498,7 @@ def learn(rows: list[HourRow], previous: HouseModel, eff: Callable[[int, float, 
         shown = errors(previous.params(), idx_for(previous.sun_facade, previous.sun_vertical), days[-SHOWN_DAYS:],
                        extra_for(previous.profile)) or shown
     keep = HouseModel.from_dict({**keep.as_dict(), "error_t": round(shown[0], 3), "error_balance": round(shown[1], 3)})
-    return LearnResult(keep, False, f"{choice} model predicts the last days better: kept", rounded)
+    # the fit itself failed: say so, "predicts better" would suggest there was something to compare
+    bad = out_of_range(candidate)
+    return LearnResult(keep, False, f"{choice} model kept: the new fit ran out of range ({bad})" if bad else
+                       f"{choice} model predicts the last days better: kept", rounded)
